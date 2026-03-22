@@ -212,9 +212,11 @@ def batch_fn(dataset, batch_size):
 
 
 def max_train_tokens_to_number(max_train_tokens):
+    max_train_tokens = str(max_train_tokens).strip()
+
     if max_train_tokens.endswith("M"):
-        return int(max_train_tokens.rstrip("M")) * 1_000_000
+        return int(float(max_train_tokens.rstrip("M")) * 1_000_000)
     elif max_train_tokens.endswith("B"):
-        return int(max_train_tokens.rstrip("B")) * 1_000_000_000
+        return int(float(max_train_tokens.rstrip("B")) * 1_000_000_000)
     else:
-        return int(max_train_tokens)
+        return int(float(max_train_tokens))

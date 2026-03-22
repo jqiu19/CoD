@@ -24,6 +24,7 @@ from loguru import logger
 from peft_pretraining import training_utils, args_utils
 from peft_pretraining.dataloader import PreprocessedIterableDataset
 from peft_pretraining.modeling_llama import LlamaForCausalLM
+from initial_scheme import initial_embedding
 
 import bitsandbytes as bnb
 
@@ -54,7 +55,7 @@ def parse_args(args):
     parser.add_argument("--max_train_tokens", type=training_utils.max_train_tokens_to_number, default=None,
                         help="Number of tokens to train on. Overwrites num_training_steps. "
                              "You can use M and B suffixes, e.g. 100M or 1B.")
-    parser.add_argument("--save_every", type=int, default=10000)
+    parser.add_argument("--save_every", type=int, default=1000)
     parser.add_argument("--save_dir", type=str, default=None)
     parser.add_argument("--tags", type=str, default=None)
     parser.add_argument("--dtype", type=str, default="bfloat16" if torch.cuda.is_bf16_supported() else "float32")
@@ -74,57 +75,110 @@ def parse_args(args):
     
     # disable ddp, single_gpu
     parser.add_argument("--single_gpu", default=False, action="store_true")
-    
+    parser.add_argument("--initialization", type=str, default='Xavier', help='how to initialize the model')
+    parser.add_argument("--init_name", type=str, default='qr', help='name for the erank_implicit initial embedding scheme')
+    parser.add_argument("--sinc_scale", type=float, default=1e2)
+    parser.add_argument("--sinc_lamb", type=float, default=1e2)
+    parser.add_argument("--qkv_act", type=str, default="cos", choices=["frac_jacobi", "none", "tanh", "sinc", "cos", "hat", "silu", "sin", "cheb", "sinc_poly"], help="Activation applied to Q/K/V after projection: Q=act(UWq), etc.")
+    parser.add_argument("--q_hd_coeffs", type=float, default= 15 * (768 ** (1 / 768) - 1)/10) #0.50 * (768**(1/768) - 1)/10)
+    parser.add_argument("--q_qkv_std", type=float, default=1.0)
+    parser.add_argument("--qkv_scale", type=float, default=0.90)
+    parser.add_argument("--q_bias_start", type=float, default=0.0)
+    parser.add_argument("--q_bias_step", type=float, default=1/768)
+    parser.add_argument("--q_bias_noise_std", type=float, default=0.002)
+    parser.add_argument("--v_hd_coeffs", type=float, default= 10 * (768 ** (1 / 768) - 1)/10)  # 0.50 * (768**(1/768) - 1)/10)
+    parser.add_argument("--v_qkv_std", type=float, default=1.0)
+    parser.add_argument("--v_bias_start", type=float, default=0.0)
+    parser.add_argument("--v_bias_step", type=float, default=1 / 768)
+    parser.add_argument("--v_bias_noise_std", type=float, default=0.002)
+    parser.add_argument("--ffn_base_std", type=float, default=1.0)
+    parser.add_argument("--ffn_bias_start", type=float, default=0.0)
+    parser.add_argument("--ffn_bias_step", type=float, default=1/768)
+    parser.add_argument("--ffn_bias_noise_std", type=float, default=0.002)
+    parser.add_argument("--ffn_hd_coeffs", type=float, default=0.5 * (768 ** (1 / 768) - 1)/10)
+
     args = parser.parse_args(args)
 
     args = args_utils.check_args_torchrun_main(args)
     return args
 
-
 @torch.no_grad()
-def evaluate_model(model, preprocess_batched, pad_idx, global_rank, world_size, device, batch_size):
-    _time = time.time()
-    val_data = datasets.load_dataset("c4", "en", split="validation", streaming=True, trust_remote_code=True) #DGX
-    val_data = val_data.shuffle(seed=42)
-    logger.info(f"Loaded validation dataset in {time.time() - _time:.2f} seconds")
+def evaluate_model(model,
+    preprocess_batched,
+    pad_idx,
+    global_rank,
+    world_size,
+    device,
+    batch_size,
+    single_gpu,):
+    was_training = model.training
+    model.eval()
+    try:
+        _time = time.time()
+        local_dir = "/home/qjw/code/python_code/LLM/CoD/LayerNorm-Scaling_2/c4/allenai-c4"
+        val_data = datasets.load_dataset(local_dir, split="validation", streaming=True, trust_remote_code=False)
+        val_data = val_data.shuffle(seed=42)
+        logger.info(f"Loaded validation dataset in {time.time() - _time:.2f} seconds")
 
-    if not args.single_gpu:
-        val_data = datasets.distributed.split_dataset_by_node(val_data, rank=global_rank, world_size=world_size)
+        is_dist = (not single_gpu) and dist.is_available() and dist.is_initialized()
+        if is_dist:
+            val_data = datasets.distributed.split_dataset_by_node(val_data, rank=global_rank, world_size=world_size)
 
-    val_data_mapped = val_data.map(
-        preprocess_batched,
-        batched=True,
-        remove_columns=["text", "timestamp", "url"],
-    )
-    val_data_mapped.batch = lambda batch_size: training_utils.batch_fn(val_data_mapped, batch_size)
+        val_data_mapped = val_data.map(
+            preprocess_batched,
+            batched=True,
+            remove_columns=["text", "timestamp", "url"],
+        )
+        val_data_mapped.batch = lambda bs: training_utils.batch_fn(val_data_mapped, bs)
 
-    target_eval_tokens = 10_000_000
-    evaluated_on_tokens = 0
-    total_loss = torch.tensor(0.0).to(device)
-    total_batches = 1
-    logger.info(f"Eval set prepared in {time.time() - _time:.2f} seconds")
+        # 让“总 tokens ≈ target_eval_tokens”
+        target_eval_tokens = 10_000_000
+        target_tokens_per_rank = max(1, target_eval_tokens // (world_size if is_dist else 1))
 
-    for batch in val_data_mapped.batch(batch_size=batch_size):
-        if evaluated_on_tokens > target_eval_tokens:
-            break
-        total_batches += 1
+        evaluated_on_tokens_local = 0
 
-        batch = {k: v.to(device) for k, v in batch.items()}
-        labels = batch["input_ids"].clone()
-        labels[labels == pad_idx] = -100
-        loss = model(**batch, labels=labels).loss
-        total_loss += loss.detach()
+        # 全局 batch 加权平均：sum(loss) / sum(num_batches)
+        loss_sum_local = torch.tensor(0.0, device=device)
+        batch_count_local = torch.tensor(0, device=device, dtype=torch.long)
 
-        evaluated_on_tokens += (batch["input_ids"] != pad_idx).sum().item() * world_size
+        logger.info(f"Eval set prepared in {time.time() - _time:.2f} seconds")
 
-    total_loss = total_loss / total_batches
+        for batch in val_data_mapped.batch(batch_size):
+            batch_tokens = (batch["input_ids"] != pad_idx).sum().item()
+            evaluated_on_tokens_local += batch_tokens
+            if evaluated_on_tokens_local >= target_tokens_per_rank:
+                break
 
-    # Gather losses across all GPUs
-    gathered_losses = [torch.zeros_like(total_loss) for _ in range(world_size)]
-    dist.all_gather(gathered_losses, total_loss)
-    total_loss = sum([t.item() for t in gathered_losses]) / world_size
+            batch = {k: v.to(device) for k, v in batch.items()}
+            labels = batch["input_ids"].clone()
+            labels[labels == pad_idx] = -100
 
-    return total_loss, evaluated_on_tokens
+            loss = model(**batch, labels=labels).loss
+            loss_sum_local += loss.detach()
+            batch_count_local += 1
+
+        # 汇总 tokens（用于日志）
+        evaluated_on_tokens = evaluated_on_tokens_local
+        if is_dist:
+            tok = torch.tensor(evaluated_on_tokens_local, device=device, dtype=torch.long)
+            dist.all_reduce(tok, op=dist.ReduceOp.SUM)
+            evaluated_on_tokens = int(tok.item())
+
+        # 汇总 loss_sum 和 batch_count，再算全局平均
+        if is_dist:
+            dist.all_reduce(loss_sum_local, op=dist.ReduceOp.SUM)
+            dist.all_reduce(batch_count_local, op=dist.ReduceOp.SUM)
+
+        total_batches = int(batch_count_local.item())
+        if total_batches > 0:
+            avg_loss = (loss_sum_local / batch_count_local.clamp(min=1)).item()
+        else:
+            avg_loss = 0.0
+        return avg_loss, evaluated_on_tokens
+    finally:
+        if was_training:
+            model.train()
+
 
 
 def main(args):
@@ -133,7 +187,7 @@ def main(args):
     random.seed(args.seed)
 
     assert "LOCAL_RANK" in os.environ, "torchrun should set LOCAL_RANK"
-    global_rank = int(os.environ['RANK'])
+    global_rank = int(os.environ["RANK"])
     local_rank = int(os.environ["LOCAL_RANK"])
     world_size = int(os.environ["WORLD_SIZE"])
     torch.cuda.set_device(local_rank)
@@ -141,10 +195,12 @@ def main(args):
     logger.info(f"Global rank {global_rank}, local rank {local_rank}, device: {torch.cuda.current_device()}")
 
     dist.init_process_group(backend="nccl", rank=global_rank, world_size=world_size)
-
     logger.info("Process group initialized")
     device = f"cuda:{local_rank}"
 
+    # -------------------------
+    # derive grad_accum from total_batch_size
+    # -------------------------
     if args.total_batch_size is not None:
         if args.gradient_accumulation is None:
             assert args.total_batch_size % world_size == 0, "total_batch_size must be divisible by world_size"
@@ -155,49 +211,50 @@ def main(args):
         "gradient_accumulation * batch_size * world_size must be equal to total_batch_size"
 
     # turn off logger
-    if global_rank != 0: logger.remove()
-            
-    # initialize wandb without config (it is passed later)
+    if global_rank != 0:
+        logger.remove()
+
+    # initialize wandb
     if global_rank == 0:
         wandb.init(project="cod", name=args.run_name)
-        
+
     logger.info(f"Using dist with rank {global_rank} (only rank 0 will log)")
     logger.info("*" * 40)
-    logger.info(f"Starting training with the arguments")
+    logger.info("Starting training with the arguments")
     for k, v in vars(args).items():
         logger.info(f"{k:30} {v}")
     logger.info("*" * 40)
-    
-    data = datasets.load_dataset("allenai/c4", "en", split="train", streaming=True)
 
+    # -------------------------
+    # data
+    # -------------------------
+    local_dir = "/home/qjw/code/python_code/LLM/CoD/LayerNorm-Scaling_2/c4/allenai-c4"
+    data = datasets.load_dataset(local_dir, split="train", streaming=True)
 
-
-    seed_for_shuffle = 32 
-    
+    seed_for_shuffle = 32
     logger.info(f"Shuffling data with seed {seed_for_shuffle}")
     data: datasets.Dataset = data.shuffle(seed=seed_for_shuffle)
-    if not args.single_gpu:
-        data = datasets.distributed.split_dataset_by_node(
-            data, rank=global_rank, world_size=world_size,
-        )
 
-    # it doesn't matter which tokenizer we use, because we train from scratch
-    # T5 tokenizer was trained on C4 and we are also training on C4, so it's a good choice
+    if not args.single_gpu:
+        data = datasets.distributed.split_dataset_by_node(data, rank=global_rank, world_size=world_size)
+
     tokenizer = AutoTokenizer.from_pretrained("t5-base", model_max_length=args.max_length)
 
     def preprocess_batched(batch):
-        batch = tokenizer(
+        return tokenizer(
             batch["text"],
             max_length=args.max_length,
             truncation=True,
             padding="max_length",
             return_tensors="pt",
         )
-        return batch
 
     dataset = PreprocessedIterableDataset(data, tokenizer, batch_size=args.batch_size, max_length=args.max_length)
     dataloader = torch.utils.data.DataLoader(dataset, batch_size=None, num_workers=args.workers)
 
+    # -------------------------
+    # model
+    # -------------------------
     model_config = AutoConfig.from_pretrained(args.model_config)
     if args.use_hf_model:
         model: HF_LlamaForCausalLM = AutoModelForCausalLM.from_config(model_config)
@@ -209,53 +266,81 @@ def main(args):
 
     global_step = 0
     update_step = 0
-    beginning_step = 0
     tokens_seen = 0
     tokens_seen_before = 0
 
+    # resume
     if args.continue_from is not None:
         logger.info("*" * 40)
         logger.info(f"Loading model from {args.continue_from}")
-        
+
         from safetensors.torch import load_file
         state_dict = load_file(f"{args.continue_from}/model.safetensors")
         model.load_state_dict(state_dict)
-        
-        # checkpoint_path = os.path.join(args.continue_from, "pytorch_model.bin")
-        # model.load_state_dict(torch.load(checkpoint_path, map_location="cpu"), strict=True)
-        logger.info(f"Model successfully loaded (strict=True policy)")
+        logger.info("Model successfully loaded (strict=True policy)")
 
-        if os.path.exists(os.path.join(args.continue_from, "training_state.json")):
-            logger.info(f"Loading training state like global_step, update_step, and tokens_seen from {args.continue_from}")
-            with open(os.path.join(args.continue_from, "training_state.json")) as f:
+        training_state_path = os.path.join(args.continue_from, "training_state.json")
+        if os.path.exists(training_state_path):
+            logger.info(f"Loading training state from {training_state_path}")
+            with open(training_state_path) as f:
                 _old_state = json.load(f)
+
             global_step = _old_state["global_step"]
             update_step = _old_state["update_step"]
             tokens_seen = _old_state["tokens_seen"]
             tokens_seen_before = _old_state["tokens_seen_before"]
+
             logger.info(f"global_step       : {global_step}")
             logger.info(f"update_step       : {update_step}")
             logger.info(f"tokens_seen       : {tokens_seen}")
             logger.info(f"tokens_seen_before: {tokens_seen_before}")
             logger.info(f"Will train for {args.num_training_steps - update_step} update steps")
         else:
-            logger.warning(f"Did not find training state in {args.continue_from}, global step will start from zero")
+            logger.warning(f"Did not find training state in {args.continue_from}, steps will start from zero")
         logger.info("*" * 40)
 
+    # init scheme (must happen BEFORE optimizer creation)
+    model = initial_embedding(model, args)
 
+    if global_rank == 0:
+        init_dir = f"{args.save_dir}/model_0"
+        os.makedirs(args.save_dir, exist_ok=True)
+        logger.info(f"Saving initial model to {init_dir}")
+        model.save_pretrained(init_dir)
+
+    # move to device/dtype BEFORE DDP wrap
     if args.dtype in ["bf16", "bfloat16"]:
         model = model.to(device=device, dtype=torch.bfloat16)
     else:
         model = model.to(device=device)
 
-    n_total_params = sum(p.numel() for p in model.parameters())
-    trainable_params = [p for p in model.parameters() if p.requires_grad]
-    # Initialize wandb
+    # -------------------------
+    # DDP WRAP (moved BEFORE optimizer/scheduler)
+    # -------------------------
+    if not args.single_gpu:
+        model = torch.nn.parallel.DistributedDataParallel(
+            model,
+            device_ids=[local_rank],
+            output_device=local_rank,
+            broadcast_buffers=False,
+        )
+        if global_rank == 0:
+            print("world_size:", dist.get_world_size())
+            print("is_ddp:", isinstance(model, torch.nn.parallel.DistributedDataParallel))
+
+    base_model = model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model
+
+    # -------------------------
+    # params / wandb config (use base_model)
+    # -------------------------
+    n_total_params = sum(p.numel() for p in base_model.parameters())
+    trainable_params = [p for p in base_model.parameters() if p.requires_grad]
+
     run_config = dict(vars(args))
     run_config.update({
-        "max_lr": run_config.pop("lr"),  # rename lr to max_lr to avoid conflicts with scheduler
+        "max_lr": run_config.pop("lr"),  # only affects logging
         "total_params_M": n_total_params / 1_000_000,
-        "dataset": 'c4',
+        "dataset": "c4",
         "model": model_config.to_dict(),
         "world_size": world_size,
         "device": str(device),
@@ -263,42 +348,49 @@ def main(args):
 
     if global_rank == 0:
         wandb.config.update(run_config, allow_val_change=True)
-        wandb.save(os.path.abspath(__file__), policy="now") # save current script
-        # fix tqdm visual length to 80 so that the progress bar
-        # doesn't jump around when changing from external display to laptop
+        wandb.save(os.path.abspath(__file__), policy="now")
         pbar = tqdm(total=args.num_training_steps - update_step, desc="Update steps", ncols=80)
-    
-    if 'galore' in args.optimizer.lower():
-        # make parameters with "rank" to a single group, if param_name has "mlp" or "attn"
+
+    # -------------------------
+    # optional GaLore grouping (build groups from base_model, AFTER DDP wrap)
+    # -------------------------
+    use_galore = ("galore" in args.optimizer.lower())
+    param_groups = None
+    if use_galore:
         galore_params = []
         target_modules_list = ["attn", "mlp"]
-        for module_name, module in model.named_modules():
+        for module_name, module in base_model.named_modules():
             if not isinstance(module, nn.Linear):
                 continue
-
-            if not any(target_key in module_name for target_key in target_modules_list):
+            if not any(tk in module_name for tk in target_modules_list):
                 continue
-            
-            print('enable GaLore for weights in module: ', module_name)
+            print("enable GaLore for weights in module:", module_name)
             galore_params.append(module.weight)
-        id_galore_params = [id(p) for p in galore_params]
-        # make parameters without "rank" to another group
-        regular_params = [p for p in model.parameters() if id(p) not in id_galore_params]
-        # then call galore_adamw
-        param_groups = [{'params': regular_params}, 
-                        {'params': galore_params, 'rank': args.rank, 'update_proj_gap': args.update_proj_gap, 'scale': args.galore_scale, 'proj_type': args.proj_type}]
-        
-    # print params and trainable params
-    logger.info(f"\n{model}\n")
-    logger.info(f"Total params: {sum(p.numel() for p in model.parameters()) / 1_000_000:.2f}M")
-    logger.info(f"Trainable params: {sum(p.numel() for p in model.parameters() if p.requires_grad) / 1_000_000:.2f}M")
-    if 'galore' in args.optimizer.lower():
-        logger.info(f"Total params with GaLore enabled: {sum(p.numel() for p in galore_params) / 1_000_000:.2f}M")
+
+        id_galore_params = {id(p) for p in galore_params}
+        regular_params = [p for p in trainable_params if id(p) not in id_galore_params]
+
+        param_groups = [
+            {"params": regular_params},
+            {"params": galore_params, "rank": args.rank, "update_proj_gap": args.update_proj_gap,
+             "scale": args.galore_scale, "proj_type": args.proj_type},
+        ]
+
+    # print params
+    logger.info(f"\n{base_model}\n")
+    logger.info(f"Total params: {n_total_params / 1_000_000:.2f}M")
+    logger.info(f"Trainable params: {sum(p.numel() for p in trainable_params) / 1_000_000:.2f}M")
+    if use_galore:
+        logger.info(f"Total params with GaLore enabled: {sum(p.numel() for p in param_groups[1]['params']) / 1_000_000:.2f}M")
     logger.info(f"Saving model to {args.save_dir} every {args.save_every} update steps")
-    
+
+    # -------------------------
+    # optimizer / scheduler (AFTER DDP wrap)
+    # -------------------------
     layer_wise_flag = False
     if args.optimizer.lower() == "adam":
-        optimizer = torch.optim.Adam(trainable_params, lr=args.lr, weight_decay=args.weight_decay)
+        optimizer = torch.optim.Adam(param_groups if param_groups is not None else trainable_params,
+                                     lr=args.lr, weight_decay=args.weight_decay)
     else:
         raise ValueError(f"Optimizer {args.optimizer} not supported")
 
@@ -311,52 +403,47 @@ def main(args):
             min_lr_ratio=args.min_lr_ratio,
         )
 
-    if not args.single_gpu:
-        model: LlamaForCausalLM = torch.nn.parallel.DistributedDataParallel(
-            model,
-            device_ids=[local_rank],
-            output_device=local_rank,
-            broadcast_buffers=False,
-        )
-
-    # global steps and others are defined above
+    # -------------------------
+    # training loop
+    # -------------------------
     pad_idx = tokenizer.pad_token_id
     update_time = time.time()
-    local_step = 0  # when continue_from is used, local_step != global_step
-
-    # ##############################
-    # TRAINING LOOP
-    # we'll never go through all the data, so no need for epochs
-    # ##############################
+    local_step = 0
 
     for batch_idx, batch in enumerate(dataloader):
-
         global_step += 1
         local_step += 1
+
         if update_step > args.num_training_steps:
-            logger.info(f"Reached max number of update steps (f{args.num_training_steps}). Stopping training.")
+            logger.info(f"Reached max number of update steps ({args.num_training_steps}). Stopping training.")
             print(f"Rank {global_rank} stopping training.")
             break
 
         batch = {k: v.to(device) for k, v in batch.items()}
         labels = batch["input_ids"].clone()
         labels[labels == pad_idx] = -100
-        tokens_seen += (batch["input_ids"] != pad_idx).sum().item() * world_size
+        tokens_seen += (batch["input_ids"] != pad_idx).sum().item()
 
         loss = model(**batch, labels=labels).loss
         scaled_loss = loss / args.gradient_accumulation
-        scaled_loss.backward()
 
-        if global_step % args.gradient_accumulation != 0:
+        if isinstance(model, torch.nn.parallel.DistributedDataParallel) and (local_step % args.gradient_accumulation) != 0:
+            with model.no_sync():
+                scaled_loss.backward()
+        else:
+            scaled_loss.backward()
+
+        if local_step % args.gradient_accumulation != 0:
             continue
 
-        # The below code is only executed during the update step
+        # update step
+        if args.grad_clipping != 0.0:
+            to_clip = base_model.parameters()
+            torch.nn.utils.clip_grad_norm_(to_clip, args.grad_clipping)
 
-        # add grad clipping
-        if args.grad_clipping != 0.0: torch.nn.utils.clip_grad_norm_(trainable_params, args.grad_clipping)
+        if global_rank == 0:
+            pbar.update(1)
 
-        if global_rank == 0: pbar.update(1)
-        
         if not layer_wise_flag:
             optimizer.step()
             scheduler.step()
@@ -365,13 +452,16 @@ def main(args):
         update_step += 1
         update_time = time.time() - update_time
 
-        # save checkpoint by save_every
+        # checkpoint
         if local_step > args.gradient_accumulation and update_step % args.save_every == 0 and global_rank == 0:
             current_model_directory = f"{args.save_dir}/model_{update_step}"
             logger.info(f"Saving model and optimizer to {current_model_directory}, update step {update_step}")
             tokenizer.save_pretrained(current_model_directory)
             os.makedirs(args.save_dir, exist_ok=True)
-            model.module.save_pretrained(current_model_directory, max_shard_size='100GB')
+
+            to_save = base_model
+            to_save.save_pretrained(current_model_directory, max_shard_size="100GB")
+
             optimizer_checkpoint = {
                 "optimizer": optimizer.state_dict(),
                 "scheduler": scheduler.state_dict(),
@@ -392,11 +482,8 @@ def main(args):
             }
             with open(f"{current_model_directory}/training_state.json", "w") as f:
                 json.dump(training_state_checkpoint, f, indent=4)
-                
-            # save wandb related info
-            wandb_info = {
-                "wandb_id": wandb.run.id,
-            }
+
+            wandb_info = {"wandb_id": wandb.run.id}
             with open(f"{args.save_dir}/wandb.json", "w") as f:
                 json.dump(wandb_info, f, indent=4)
 
@@ -404,50 +491,48 @@ def main(args):
         if update_step % args.eval_every == 0:
             logger.info(f"Performing evaluation at step {update_step}")
             total_loss, evaluated_on_tokens = evaluate_model(
-                model, preprocess_batched, pad_idx, global_rank, world_size, device, args.batch_size
+                model, preprocess_batched, pad_idx, global_rank, world_size, device, args.batch_size, args.single_gpu
             )
             if global_rank == 0:
-                wandb.log({
-                    "final_eval_loss": total_loss,
-                    "final_eval_tokens": evaluated_on_tokens,
-                    },
+                wandb.log(
+                    {"final_eval_loss": total_loss, "final_eval_tokens": evaluated_on_tokens},
                     step=global_step,
                 )
+                print(f"final_eval_loss: {total_loss:.2e}, final_eval_tokens: {evaluated_on_tokens:.2e}")
             logger.info(f"Eval loss at step {update_step}: {total_loss}")
 
-        if not layer_wise_flag:
-            lr = optimizer.param_groups[0]["lr"]
-        else:
-            pass
+        lr = optimizer.param_groups[0]["lr"] if not layer_wise_flag else None
         tokens_in_update = tokens_seen - tokens_seen_before
         tokens_seen_before = tokens_seen
         batches_in_update = args.gradient_accumulation * world_size
 
         if global_rank == 0:
-            wandb.log({
-                "loss": loss.item(),
-                "lr": lr,
-                "update_step": update_step,
-                "tokens_seen": tokens_seen,
-                "throughput_tokens": tokens_in_update / update_time,
-                "throughput_examples": args.total_batch_size / update_time,
-                "throughput_batches": batches_in_update / update_time,
+            wandb.log(
+                {
+                    "loss": loss.item(),
+                    "lr": lr,
+                    "update_step": update_step,
+                    "tokens_seen": tokens_seen,
+                    "throughput_tokens": tokens_in_update / update_time,
+                    "throughput_examples": args.total_batch_size / update_time,
+                    "throughput_batches": batches_in_update / update_time,
                 },
                 step=global_step,
             )
+
         update_time = time.time()
 
-    # ##############################
-    # END of training loop
-    # ##############################
     logger.info("Training finished")
-    if global_rank == 0: pbar.close()
+    if global_rank == 0:
+        pbar.close()
 
+    # final save if needed
     current_model_directory = f"{args.save_dir}/model_{update_step}"
     if global_rank == 0 and not os.path.exists(current_model_directory):
         logger.info(f"Saving model and optimizer to {current_model_directory}, update step {update_step}")
         os.makedirs(args.save_dir, exist_ok=True)
-        model.module.save_pretrained(current_model_directory)
+
+        base_model.save_pretrained(current_model_directory)
 
         optimizer_checkpoint = {
             "optimizer": optimizer.state_dict(),
@@ -470,28 +555,29 @@ def main(args):
         with open(f"{current_model_directory}/training_state.json", "w") as f:
             json.dump(training_state_checkpoint, f, indent=4)
 
-    # Final evaluation
+    # final evaluation
     logger.info("Running final evaluation")
     model.eval()
     del loss, optimizer, scheduler
-    import gc; gc.collect()
+    import gc
+    gc.collect()
     torch.cuda.empty_cache()
 
     total_loss, evaluated_on_tokens = evaluate_model(
-        model, preprocess_batched, pad_idx, global_rank, world_size, device, args.batch_size
+        model, preprocess_batched, pad_idx, global_rank, world_size, device, args.batch_size, args.single_gpu
     )
 
     if global_rank == 0:
-        wandb.log({
-            "final_eval_loss": total_loss,
-            "final_eval_tokens": evaluated_on_tokens,
-            },
+        wandb.log(
+            {"final_eval_loss": total_loss, "final_eval_tokens": evaluated_on_tokens},
             step=global_step,
         )
         logger.info(f"Final eval loss: {total_loss}")
+        print(f"final_eval_loss: {total_loss:.2e}, final_eval_tokens: {evaluated_on_tokens:.2e}")
 
     logger.info("Script finished successfully")
     print(f"Rank {global_rank} finished successfully")
+
 
 
 if __name__ == "__main__":
