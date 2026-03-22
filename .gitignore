@@ -1,0 +1,11 @@
+# Ignore everything by default
+*
+
+# But allow .py files
+!*.py
+
+# And allow .sh files
+!*.sh
+
+# Also track .gitignore itself
+!.gitignore

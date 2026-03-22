@@ -1,1 +1,0 @@
-/home/qjw/code/python_code/LLM/CoD/LayerNorm-Scaling_2/torchrun_main.py
